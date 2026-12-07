@@ -2,6 +2,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -381,6 +382,53 @@ class TestUpdateOrchestrationAndCLI(unittest.TestCase):
                 rc = mod.run_update(install_dir, force=True, state_dir=root / "state")
             self.assertEqual(rc, 0)
             self.assertEqual(mod.read_installed_version(install_dir), "2.38.0")
+
+
+class TestInstallAndUninstallScripts(unittest.TestCase):
+    def test_install_and_uninstall_scripts_in_temp_home(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        install_sh = repo_root / "install.sh"
+        uninstall_sh = repo_root / "uninstall.sh"
+
+        with tempfile.TemporaryDirectory() as fake_home:
+            env = {**os.environ, "HOME": fake_home}
+            res = subprocess.run(
+                [str(install_sh), "--install-dir", "/tmp/custom-agy", "--no-enable"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            home_path = Path(fake_home)
+            bin_path = home_path / ".local" / "bin" / "antigravity-updater"
+            service_path = (
+                home_path / ".config" / "systemd" / "user" / "antigravity-updater.service"
+            )
+            timer_path = (
+                home_path / ".config" / "systemd" / "user" / "antigravity-updater.timer"
+            )
+
+            self.assertTrue(bin_path.is_file())
+            self.assertTrue(os.access(bin_path, os.X_OK))
+            service_text = service_path.read_text(encoding="utf-8")
+            self.assertIn(f"{bin_path} --install-dir /tmp/custom-agy", service_text)
+            timer_text = timer_path.read_text(encoding="utf-8")
+            self.assertIn("OnCalendar=daily", timer_text)
+            self.assertIn("Persistent=true", timer_text)
+
+            unres = subprocess.run(
+                [str(uninstall_sh), "--no-disable"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(unres.returncode, 0, msg=unres.stderr)
+            self.assertFalse(bin_path.exists())
+            self.assertFalse(service_path.exists())
+            self.assertFalse(timer_path.exists())
 
 
 if __name__ == "__main__":

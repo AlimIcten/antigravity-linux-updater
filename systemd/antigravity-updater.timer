@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily update check for Google Antigravity Linux app
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
