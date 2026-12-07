@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import urllib.error
 import urllib.request
@@ -20,7 +23,10 @@ from pathlib import Path
 
 DOWNLOAD_PAGE_URL = "https://antigravity.google/download"
 DEFAULT_INSTALL_DIR = Path.home() / "Antigravity-x64"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "antigravity-updater"
 USER_AGENT = "antigravity-linux-updater/1.0"
+
+logger = logging.getLogger("antigravity-updater")
 
 _LINUX_X64_HUB_URL_RE = re.compile(
     r"https://storage\.googleapis\.com/antigravity-public/antigravity-hub/"
@@ -243,3 +249,177 @@ def send_notification(title: str, body: str, enabled: bool = True) -> None:
         )
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def download_file(url: str, dest: Path, timeout: int = 300) -> None:
+    """Download a remote URL to dest in streaming chunks."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise UpdaterError(f"Failed to download {url}: {exc}") from exc
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        prog="antigravity-updater",
+        description="Check for and safely install Antigravity Linux tar.gz updates.",
+    )
+    parser.add_argument(
+        "--install-dir",
+        type=Path,
+        default=DEFAULT_INSTALL_DIR,
+        help=f"Antigravity installation directory (default: {DEFAULT_INSTALL_DIR})",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Only check for updates without downloading or installing.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be updated without downloading or modifying files.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Reinstall even if the installed version matches the latest version.",
+    )
+    parser.add_argument(
+        "--no-notify",
+        action="store_true",
+        help="Disable desktop notifications via notify-send.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging.",
+    )
+    return parser.parse_args(argv)
+
+
+def run_update(
+    install_dir: Path,
+    *,
+    check_only: bool = False,
+    dry_run: bool = False,
+    force: bool = False,
+    notify: bool = True,
+    state_dir: Path = DEFAULT_STATE_DIR,
+    download_url: str = DOWNLOAD_PAGE_URL,
+) -> int:
+    """Run one update check-and-install cycle."""
+    install_dir = install_dir.expanduser().resolve()
+    lock_path = state_dir / "update.lock"
+
+    with acquire_lock(lock_path):
+        local_version = read_installed_version(install_dir)
+        logger.info("Installed Antigravity version: %s (%s)", local_version, install_dir)
+
+        release = fetch_latest_release(download_url)
+        logger.info("Latest available version: %s (%s)", release.version, release.release_id)
+
+        has_update = is_newer_version(release.version, local_version)
+        if not has_update and not force:
+            logger.info("Antigravity is already up to date (%s).", local_version)
+            return 0
+
+        if check_only:
+            logger.info(
+                "Update available: %s -> %s (%s)",
+                local_version,
+                release.version,
+                release.url,
+            )
+            return 0
+
+        if dry_run:
+            logger.info(
+                "[dry-run] Would download %s and update %s (%s -> %s).",
+                release.url,
+                install_dir,
+                local_version,
+                release.version,
+            )
+            return 0
+
+        if is_app_running(install_dir):
+            logger.info(
+                "Antigravity is currently running; deferring update (%s -> %s) to next run.",
+                local_version,
+                release.version,
+            )
+            send_notification(
+                "Antigravity Update Ready",
+                f"Version {release.version} is available (installed: {local_version}). "
+                "Close Antigravity to allow automatic update on the next check.",
+                enabled=notify,
+            )
+            return 0
+
+        staging_dir = install_dir.parent / f".{install_dir.name}.update-staging"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            tarball_path = staging_dir / "Antigravity.tar.gz"
+            logger.info("Downloading %s ...", release.url)
+            download_file(release.url, tarball_path)
+
+            logger.info("Extracting and verifying archive...")
+            extracted_dir = extract_and_verify(tarball_path, staging_dir, release.version)
+
+            if is_app_running(install_dir):
+                logger.info(
+                    "Antigravity was launched during download; deferring swap to next run."
+                )
+                return 0
+
+            logger.info("Installing Antigravity %s into %s ...", release.version, install_dir)
+            atomic_swap_install(install_dir, extracted_dir)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+        logger.info(
+            "Successfully updated Antigravity: %s -> %s",
+            local_version,
+            release.version,
+        )
+        send_notification(
+            "Antigravity Updated",
+            f"Updated from {local_version} to {release.version}.",
+            enabled=notify,
+        )
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+    try:
+        return run_update(
+            args.install_dir,
+            check_only=args.check,
+            dry_run=args.dry_run,
+            force=args.force,
+            notify=not args.no_notify,
+        )
+    except LockError as exc:
+        logger.warning("%s", exc)
+        return 0
+    except UpdaterError as exc:
+        logger.error("Update failed: %s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

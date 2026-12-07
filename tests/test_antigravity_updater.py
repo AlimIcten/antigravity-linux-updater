@@ -244,5 +244,144 @@ class TestProcessLockAndAtomicInstall(unittest.TestCase):
             self.assertFalse((root / "Antigravity-x64.bak").exists())
 
 
+class TestUpdateOrchestrationAndCLI(unittest.TestCase):
+    def _make_release(self, version: str):
+        from antigravity_updater import ReleaseInfo
+
+        return ReleaseInfo(
+            version=version,
+            release_id=f"{version}-12345",
+            url=f"https://storage.googleapis.com/antigravity-public/antigravity-hub/{version}-12345/linux-x64/Antigravity.tar.gz",
+        )
+
+    def test_run_update_up_to_date_skips_download(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.38.0")
+                ),
+                mock.patch.object(mod, "download_file") as dl_mock,
+            ):
+                rc = mod.run_update(install_dir, state_dir=root / "state")
+            self.assertEqual(rc, 0)
+            dl_mock.assert_not_called()
+
+    def test_run_update_check_only_does_not_download(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.39.0")
+                ),
+                mock.patch.object(mod, "download_file") as dl_mock,
+            ):
+                rc = mod.run_update(
+                    install_dir, check_only=True, state_dir=root / "state"
+                )
+            self.assertEqual(rc, 0)
+            dl_mock.assert_not_called()
+
+    def test_run_update_dry_run_does_not_download(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.39.0")
+                ),
+                mock.patch.object(mod, "download_file") as dl_mock,
+            ):
+                rc = mod.run_update(
+                    install_dir, dry_run=True, state_dir=root / "state"
+                )
+            self.assertEqual(rc, 0)
+            dl_mock.assert_not_called()
+
+    def test_run_update_skips_when_app_is_running(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.39.0")
+                ),
+                mock.patch.object(mod, "is_app_running", return_value=True),
+                mock.patch.object(mod, "download_file") as dl_mock,
+                mock.patch.object(mod, "send_notification") as notify_mock,
+            ):
+                rc = mod.run_update(install_dir, state_dir=root / "state")
+            self.assertEqual(rc, 0)
+            dl_mock.assert_not_called()
+            notify_mock.assert_called_once()
+            self.assertEqual(mod.read_installed_version(install_dir), "2.38.0")
+
+    def test_run_update_full_success_replaces_install_dir(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            src_tar = root / "remote.tar.gz"
+            build_fake_tarball(src_tar, "2.39.0")
+
+            def fake_download(url: str, dest: Path, timeout: int = 300) -> None:
+                dest.write_bytes(src_tar.read_bytes())
+
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.39.0")
+                ),
+                mock.patch.object(mod, "is_app_running", return_value=False),
+                mock.patch.object(mod, "download_file", side_effect=fake_download),
+                mock.patch.object(mod, "send_notification") as notify_mock,
+            ):
+                rc = mod.run_update(install_dir, state_dir=root / "state")
+            self.assertEqual(rc, 0)
+            self.assertEqual(mod.read_installed_version(install_dir), "2.39.0")
+            self.assertFalse((root / ".Antigravity-x64.update-staging").exists())
+            notify_mock.assert_called_once()
+
+    def test_run_update_force_reinstalls_same_version(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            src_tar = root / "remote.tar.gz"
+            build_fake_tarball(src_tar, "2.38.0")
+
+            def fake_download(url: str, dest: Path, timeout: int = 300) -> None:
+                dest.write_bytes(src_tar.read_bytes())
+
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.38.0")
+                ),
+                mock.patch.object(mod, "is_app_running", return_value=False),
+                mock.patch.object(mod, "download_file", side_effect=fake_download),
+                mock.patch.object(mod, "send_notification"),
+            ):
+                rc = mod.run_update(install_dir, force=True, state_dir=root / "state")
+            self.assertEqual(rc, 0)
+            self.assertEqual(mod.read_installed_version(install_dir), "2.38.0")
+
+
 if __name__ == "__main__":
     unittest.main()
