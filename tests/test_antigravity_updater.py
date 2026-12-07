@@ -196,6 +196,51 @@ class TestProcessLockAndAtomicInstall(unittest.TestCase):
                 extract_and_verify(tar_path, staging_dir, "2.39.0")
             self.assertFalse((root / "evil.txt").exists())
 
+    def test_extract_and_verify_rejects_non_executable_binary(self) -> None:
+        from antigravity_updater import UpdaterError, extract_and_verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            build_fake_install_dir(src, "2.39.0")
+            (src / "antigravity").chmod(0o644)
+            tar_path = root / "nonexec.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                for item in sorted(src.rglob("*")):
+                    tf.add(item, arcname=f"Antigravity-x64/{item.relative_to(src)}")
+            with self.assertRaises(UpdaterError):
+                extract_and_verify(tar_path, root / "staging", "2.39.0")
+
+    def test_extract_and_verify_wraps_truncated_tarball_in_updater_error(self) -> None:
+        from antigravity_updater import UpdaterError, extract_and_verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full_tar = root / "full.tar.gz"
+            build_fake_tarball(full_tar, "2.39.0")
+            truncated_tar = root / "truncated.tar.gz"
+            raw = full_tar.read_bytes()
+            truncated_tar.write_bytes(raw[: len(raw) // 2])
+            with self.assertRaises(UpdaterError):
+                extract_and_verify(truncated_tar, root / "staging", "2.39.0")
+
+    def test_atomic_swap_handles_dangling_bak_symlink(self) -> None:
+        from antigravity_updater import atomic_swap_install, read_installed_version
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            backup_dir = root / "Antigravity-x64.bak"
+            new_dir = root / "staging" / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            build_fake_install_dir(new_dir, "2.39.0")
+            os.symlink(root / "does-not-exist", backup_dir)
+
+            atomic_swap_install(install_dir, new_dir)
+
+            self.assertEqual(read_installed_version(install_dir), "2.39.0")
+            self.assertFalse(os.path.lexists(backup_dir))
+
     def test_atomic_swap_replaces_and_cleans_stale_bak(self) -> None:
         from antigravity_updater import atomic_swap_install, read_installed_version
 
@@ -393,7 +438,7 @@ class TestInstallAndUninstallScripts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as fake_home:
             env = {**os.environ, "HOME": fake_home}
             res = subprocess.run(
-                [str(install_sh), "--install-dir", "/tmp/custom-agy", "--no-enable"],
+                [str(install_sh), "--install-dir", "/tmp/custom agy", "--no-enable"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -413,7 +458,9 @@ class TestInstallAndUninstallScripts(unittest.TestCase):
             self.assertTrue(bin_path.is_file())
             self.assertTrue(os.access(bin_path, os.X_OK))
             service_text = service_path.read_text(encoding="utf-8")
-            self.assertIn(f"{bin_path} --install-dir /tmp/custom-agy", service_text)
+            self.assertIn(f'"{bin_path}" --install-dir "/tmp/custom agy"', service_text)
+            self.assertNotIn("network-online.target", service_text)
+            self.assertIn("Restart=on-failure", service_text)
             timer_text = timer_path.read_text(encoding="utf-8")
             self.assertIn("OnCalendar=daily", timer_text)
             self.assertIn("Persistent=true", timer_text)

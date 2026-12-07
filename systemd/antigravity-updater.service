@@ -1,10 +1,12 @@
 [Unit]
 Description=Check and update Google Antigravity Linux app (tar.gz)
-Wants=network-online.target
-After=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
-ExecStart=@BIN_PATH@ --install-dir @INSTALL_DIR@
+ExecStart="@BIN_PATH@" --install-dir "@INSTALL_DIR@"
+Restart=on-failure
+RestartSec=5m
 Nice=10
 IOSchedulingClass=idle

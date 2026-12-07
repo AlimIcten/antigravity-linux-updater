@@ -36,12 +36,20 @@ mkdir -p "${BIN_DIR}" "${SYSTEMD_DIR}"
 install -m 755 "${SCRIPT_DIR}/antigravity_updater.py" "${BIN_PATH}"
 
 python3 - "${SCRIPT_DIR}/systemd/antigravity-updater.service" "${SERVICE_PATH}" "${BIN_PATH}" "${INSTALL_DIR}" <<'PY'
+import os
 import sys
 from pathlib import Path
 
+def systemd_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
 src, dst, bin_path, install_dir = sys.argv[1:5]
+abs_bin = os.path.abspath(os.path.expanduser(bin_path))
+abs_install = os.path.abspath(os.path.expanduser(install_dir))
 text = Path(src).read_text(encoding="utf-8")
-text = text.replace("@BIN_PATH@", bin_path).replace("@INSTALL_DIR@", install_dir)
+text = text.replace("@BIN_PATH@", systemd_escape(abs_bin)).replace(
+    "@INSTALL_DIR@", systemd_escape(abs_install)
+)
 Path(dst).write_text(text, encoding="utf-8")
 PY
 

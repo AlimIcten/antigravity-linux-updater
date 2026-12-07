@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import http.client
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ import sys
 import tarfile
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,7 +124,12 @@ def fetch_latest_release(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             html = resp.read().decode("utf-8", errors="replace")
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        TimeoutError,
+    ) as exc:
         raise UpdaterError(
             f"Failed to fetch download page {download_url}: {exc}"
         ) from exc
@@ -158,13 +165,18 @@ def is_app_running(install_dir: Path, proc_root: Path = Path("/proc")) -> bool:
 @contextlib.contextmanager
 def acquire_lock(lock_path: Path) -> Iterator[None]:
     """Acquire an exclusive non-blocking advisory lock."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = lock_path.open("a+")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = lock_path.open("a+")
+    except OSError as exc:
+        raise UpdaterError(f"Failed to open lock file {lock_path}: {exc}") from exc
     try:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise LockError(f"Another updater instance holds {lock_path}") from exc
+        except OSError as exc:
+            raise UpdaterError(f"Failed to lock {lock_path}: {exc}") from exc
         yield
     finally:
         try:
@@ -174,19 +186,34 @@ def acquire_lock(lock_path: Path) -> Iterator[None]:
         lock_file.close()
 
 
+def _remove_path(path: Path) -> None:
+    """Remove a file, symlink (including dangling), or directory."""
+    if not os.path.lexists(path):
+        return
+    try:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    except OSError as exc:
+        raise UpdaterError(f"Failed to remove {path}: {exc}") from exc
+
+
 def extract_and_verify(
     tarball_path: Path, staging_dir: Path, expected_version: str
 ) -> Path:
     """Extract tarball safely into staging_dir and verify binary & version."""
     extract_dir = staging_dir / "extracted"
-    if extract_dir.exists():
-        shutil.rmtree(extract_dir)
-    extract_dir.mkdir(parents=True, exist_ok=True)
+    _remove_path(extract_dir)
+    try:
+        extract_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UpdaterError(f"Failed to create staging directory {extract_dir}: {exc}") from exc
 
     try:
         with tarfile.open(tarball_path, "r:gz") as tf:
             tf.extractall(extract_dir, filter="data")
-    except (tarfile.TarError, OSError) as exc:
+    except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
         raise UpdaterError(f"Failed to extract {tarball_path}: {exc}") from exc
 
     if (extract_dir / "antigravity").is_file():
@@ -200,6 +227,10 @@ def extract_and_verify(
             )
         candidate = matching[0]
 
+    binary_path = candidate / "antigravity"
+    if not os.access(binary_path, os.X_OK):
+        raise UpdaterError(f"Extracted binary is not executable: {binary_path}")
+
     extracted_version = read_installed_version(candidate)
     if extracted_version != expected_version:
         raise UpdaterError(
@@ -211,10 +242,15 @@ def extract_and_verify(
 def atomic_swap_install(install_dir: Path, new_dir: Path) -> None:
     """Atomically replace install_dir with new_dir, rolling back on failure."""
     backup_dir = install_dir.with_name(f"{install_dir.name}.bak")
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
+    _remove_path(backup_dir)
 
-    install_dir.rename(backup_dir)
+    try:
+        install_dir.rename(backup_dir)
+    except OSError as exc:
+        raise UpdaterError(
+            f"Failed to move {install_dir} to {backup_dir}: {exc}"
+        ) from exc
+
     try:
         new_dir.rename(install_dir)
     except OSError as exc:
@@ -258,7 +294,12 @@ def download_file(url: str, dest: Path, timeout: int = 300) -> None:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
             shutil.copyfileobj(resp, out, length=1024 * 1024)
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        TimeoutError,
+    ) as exc:
         raise UpdaterError(f"Failed to download {url}: {exc}") from exc
 
 
@@ -362,9 +403,11 @@ def run_update(
             return 0
 
         staging_dir = install_dir.parent / f".{install_dir.name}.update-staging"
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir)
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        _remove_path(staging_dir)
+        try:
+            staging_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise UpdaterError(f"Failed to create staging directory {staging_dir}: {exc}") from exc
 
         try:
             tarball_path = staging_dir / "Antigravity.tar.gz"
