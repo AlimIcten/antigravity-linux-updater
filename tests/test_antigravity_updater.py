@@ -1,8 +1,12 @@
+import io
 import json
+import os
 import struct
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 def build_fake_asar(asar_path: Path, package_json: dict) -> None:
@@ -82,6 +86,162 @@ class TestVersionAndReleaseDiscovery(unittest.TestCase):
 
         with self.assertRaises(UpdaterError):
             parse_download_page("<html><body>No downloads here</body></html>")
+
+
+def build_fake_install_dir(install_dir: Path, version: str) -> None:
+    """Create a minimal Antigravity install directory with binary and app.asar."""
+    install_dir.mkdir(parents=True, exist_ok=True)
+    binary = install_dir / "antigravity"
+    binary.write_bytes(b"#!/bin/sh\necho antigravity\n")
+    binary.chmod(0o755)
+    build_fake_asar(
+        install_dir / "resources" / "app.asar",
+        {"name": "antigravity", "version": version},
+    )
+
+
+def build_fake_tarball(
+    tar_path: Path,
+    version: str,
+    top_dir: str | None = "Antigravity-x64",
+    extra_members: list[tuple[str, bytes]] | None = None,
+) -> None:
+    """Create a synthetic Antigravity.tar.gz archive."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src_root = Path(tmp) / (top_dir or "flat")
+        build_fake_install_dir(src_root, version)
+        with tarfile.open(tar_path, "w:gz") as tf:
+            for item in sorted(src_root.rglob("*")):
+                rel = item.relative_to(src_root)
+                arcname = f"{top_dir}/{rel}" if top_dir else str(rel)
+                tf.add(item, arcname=arcname)
+            if extra_members:
+                for member_name, data in extra_members:
+                    info = tarfile.TarInfo(name=member_name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+
+
+class TestProcessLockAndAtomicInstall(unittest.TestCase):
+    def test_is_app_running_detects_matching_exe_and_deleted_suffix(self) -> None:
+        from antigravity_updater import is_app_running
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            proc_root = root / "proc"
+            (proc_root / "100").mkdir(parents=True)
+            os.symlink("/usr/bin/python3", proc_root / "100" / "exe")
+            self.assertFalse(is_app_running(install_dir, proc_root=proc_root))
+
+            (proc_root / "200").mkdir(parents=True)
+            os.symlink(str(install_dir / "antigravity"), proc_root / "200" / "exe")
+            self.assertTrue(is_app_running(install_dir, proc_root=proc_root))
+
+            (proc_root / "200" / "exe").unlink()
+            os.symlink(
+                f"{install_dir / 'antigravity'} (deleted)",
+                proc_root / "200" / "exe",
+            )
+            self.assertTrue(is_app_running(install_dir, proc_root=proc_root))
+
+    def test_acquire_lock_prevents_concurrent_runs(self) -> None:
+        from antigravity_updater import LockError, acquire_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "state" / "update.lock"
+            with acquire_lock(lock_path):
+                with self.assertRaises(LockError):
+                    with acquire_lock(lock_path):
+                        pass
+
+    def test_extract_and_verify_nested_and_flat_tarballs(self) -> None:
+        from antigravity_updater import extract_and_verify, read_installed_version
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label, top_dir in [("nested", "Antigravity-x64"), ("flat", None)]:
+                tar_path = root / f"{label}.tar.gz"
+                build_fake_tarball(tar_path, "2.39.0", top_dir=top_dir)
+                staging_dir = root / f"stage-{label}"
+                extracted = extract_and_verify(tar_path, staging_dir, "2.39.0")
+                self.assertTrue((extracted / "antigravity").is_file())
+                self.assertEqual(read_installed_version(extracted), "2.39.0")
+
+    def test_extract_and_verify_rejects_version_mismatch(self) -> None:
+        from antigravity_updater import UpdaterError, extract_and_verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tar_path = root / "badver.tar.gz"
+            build_fake_tarball(tar_path, "2.38.0")
+            with self.assertRaises(UpdaterError):
+                extract_and_verify(tar_path, root / "staging", "2.39.0")
+
+    def test_extract_and_verify_rejects_path_traversal(self) -> None:
+        from antigravity_updater import UpdaterError, extract_and_verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tar_path = root / "evil.tar.gz"
+            build_fake_tarball(
+                tar_path,
+                "2.39.0",
+                extra_members=[("../evil.txt", b"pwned")],
+            )
+            staging_dir = root / "staging"
+            with self.assertRaises(UpdaterError):
+                extract_and_verify(tar_path, staging_dir, "2.39.0")
+            self.assertFalse((root / "evil.txt").exists())
+
+    def test_atomic_swap_replaces_and_cleans_stale_bak(self) -> None:
+        from antigravity_updater import atomic_swap_install, read_installed_version
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            backup_dir = root / "Antigravity-x64.bak"
+            new_dir = root / "staging" / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            build_fake_install_dir(backup_dir, "2.37.0")
+            build_fake_install_dir(new_dir, "2.39.0")
+
+            atomic_swap_install(install_dir, new_dir)
+
+            self.assertEqual(read_installed_version(install_dir), "2.39.0")
+            self.assertFalse(backup_dir.exists())
+
+    def test_atomic_swap_rolls_back_on_failure(self) -> None:
+        from antigravity_updater import (
+            UpdaterError,
+            atomic_swap_install,
+            read_installed_version,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            new_dir = root / "staging" / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.38.0")
+            build_fake_install_dir(new_dir, "2.39.0")
+
+            real_rename = Path.rename
+            calls = 0
+
+            def flaky_rename(self_path: Path, target: Path) -> Path:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("simulated swap failure")
+                return real_rename(self_path, target)
+
+            with mock.patch.object(Path, "rename", flaky_rename):
+                with self.assertRaises(UpdaterError):
+                    atomic_swap_install(install_dir, new_dir)
+
+            self.assertEqual(read_installed_version(install_dir), "2.38.0")
+            self.assertFalse((root / "Antigravity-x64.bak").exists())
 
 
 if __name__ == "__main__":

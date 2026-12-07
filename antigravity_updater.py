@@ -3,11 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import os
 import re
+import shutil
 import struct
+import subprocess
+import tarfile
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +30,10 @@ _LINUX_X64_HUB_URL_RE = re.compile(
 
 class UpdaterError(Exception):
     """Raised when version discovery, verification, or installation fails."""
+
+
+class LockError(UpdaterError):
+    """Raised when another updater instance already holds the lock."""
 
 
 @dataclass(frozen=True)
@@ -110,3 +121,125 @@ def fetch_latest_release(
             f"Failed to fetch download page {download_url}: {exc}"
         ) from exc
     return parse_download_page(html)
+
+
+def is_app_running(install_dir: Path, proc_root: Path = Path("/proc")) -> bool:
+    """Return True if any process is executing <install_dir>/antigravity."""
+    target_exe = (install_dir / "antigravity").resolve()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return False
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        exe_link = entry / "exe"
+        try:
+            link_target = os.readlink(exe_link)
+        except OSError:
+            continue
+        if link_target.endswith(" (deleted)"):
+            link_target = link_target[: -len(" (deleted)")]
+        try:
+            if Path(link_target).resolve() == target_exe:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+@contextlib.contextmanager
+def acquire_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking advisory lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = lock_path.open("a+")
+    try:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockError(f"Another updater instance holds {lock_path}") from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_file.close()
+
+
+def extract_and_verify(
+    tarball_path: Path, staging_dir: Path, expected_version: str
+) -> Path:
+    """Extract tarball safely into staging_dir and verify binary & version."""
+    extract_dir = staging_dir / "extracted"
+    if extract_dir.exists():
+        shutil.rmtree(extract_dir)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with tarfile.open(tarball_path, "r:gz") as tf:
+            tf.extractall(extract_dir, filter="data")
+    except (tarfile.TarError, OSError) as exc:
+        raise UpdaterError(f"Failed to extract {tarball_path}: {exc}") from exc
+
+    if (extract_dir / "antigravity").is_file():
+        candidate = extract_dir
+    else:
+        subdirs = [p for p in extract_dir.iterdir() if p.is_dir()]
+        matching = [p for p in subdirs if (p / "antigravity").is_file()]
+        if len(matching) != 1:
+            raise UpdaterError(
+                f"Extracted archive at {extract_dir} does not contain antigravity binary"
+            )
+        candidate = matching[0]
+
+    extracted_version = read_installed_version(candidate)
+    if extracted_version != expected_version:
+        raise UpdaterError(
+            f"Version mismatch in archive: expected {expected_version}, got {extracted_version}"
+        )
+    return candidate
+
+
+def atomic_swap_install(install_dir: Path, new_dir: Path) -> None:
+    """Atomically replace install_dir with new_dir, rolling back on failure."""
+    backup_dir = install_dir.with_name(f"{install_dir.name}.bak")
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+
+    install_dir.rename(backup_dir)
+    try:
+        new_dir.rename(install_dir)
+    except OSError as exc:
+        try:
+            if not install_dir.exists() and backup_dir.exists():
+                backup_dir.rename(install_dir)
+        except OSError as rollback_exc:
+            raise UpdaterError(
+                f"Swap failed ({exc}) and rollback failed ({rollback_exc})"
+            ) from rollback_exc
+        raise UpdaterError(
+            f"Swap failed and was rolled back cleanly: {exc}"
+        ) from exc
+
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def send_notification(title: str, body: str, enabled: bool = True) -> None:
+    """Send a best-effort desktop notification via notify-send."""
+    if not enabled:
+        return
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return
+    try:
+        subprocess.run(
+            [notify_bin, title, body],
+            check=False,
+            timeout=5,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
