@@ -1,6 +1,6 @@
 # Antigravity Linux Auto-Updater
 
-Google Antigravity Linux `.tar.gz` kurulumu (`/home/alim/Antigravity-x64`) için günde bir kez otomatik güncelleme kontrolü yapan ve güvenli şekilde üstüne kuran araç.
+Google Antigravity Linux `.tar.gz` kurulumu (varsayılan `~/Antigravity-x64`) için otomatik güncelleme kontrolü yapan ve güvenli şekilde üstüne kuran araç.
 
 ## Özellikler
 
