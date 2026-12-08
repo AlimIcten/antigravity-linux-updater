@@ -5,7 +5,7 @@ StartLimitBurst=3
 
 [Service]
 Type=oneshot
-ExecStart="@BIN_PATH@" --install-dir "@INSTALL_DIR@"
+ExecStart="@BIN_PATH@" --install-dir "@INSTALL_DIR@" --min-interval-hours 24
 Restart=on-failure
 RestartSec=5m
 Nice=10

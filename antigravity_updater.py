@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -303,6 +304,28 @@ def download_file(url: str, dest: Path, timeout: int = 300) -> None:
         raise UpdaterError(f"Failed to download {url}: {exc}") from exc
 
 
+def load_state(state_path: Path) -> dict[str, object]:
+    """Load persisted updater state, returning an empty dict if absent or corrupt."""
+    if not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state_path: Path, state: dict[str, object]) -> None:
+    """Persist updater state atomically."""
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = state_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp_path.replace(state_path)
+    except OSError as exc:
+        logger.warning("Failed to persist state to %s: %s", state_path, exc)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -331,6 +354,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Reinstall even if the installed version matches the latest version.",
     )
     parser.add_argument(
+        "--min-interval-hours",
+        type=float,
+        default=0.0,
+        help="Skip network check if last successful check was newer than this many hours "
+        "(ignored when an update is pending or --force/--check/--dry-run is used).",
+    )
+    parser.add_argument(
         "--no-notify",
         action="store_true",
         help="Disable desktop notifications via notify-send.",
@@ -350,23 +380,73 @@ def run_update(
     dry_run: bool = False,
     force: bool = False,
     notify: bool = True,
+    min_interval_hours: float = 0.0,
     state_dir: Path = DEFAULT_STATE_DIR,
     download_url: str = DOWNLOAD_PAGE_URL,
 ) -> int:
     """Run one update check-and-install cycle."""
     install_dir = install_dir.expanduser().resolve()
     lock_path = state_dir / "update.lock"
+    state_path = state_dir / "state.json"
 
     with acquire_lock(lock_path):
         local_version = read_installed_version(install_dir)
         logger.info("Installed Antigravity version: %s (%s)", local_version, install_dir)
 
+        state = load_state(state_path)
+        pending_version = state.get("pending_version")
+        notified_version = state.get("notified_version")
+        last_check_ts = state.get("last_check_ts")
+
+        has_pending = (
+            isinstance(pending_version, str)
+            and bool(pending_version)
+            and is_newer_version(pending_version, local_version)
+        )
+
+        if not check_only and not dry_run and not force:
+            if has_pending:
+                if is_app_running(install_dir):
+                    logger.info(
+                        "Pending update (%s -> %s) still deferred: Antigravity is running.",
+                        local_version,
+                        pending_version,
+                    )
+                    return 0
+                logger.info(
+                    "Antigravity is now closed; proceeding with pending update (%s -> %s).",
+                    local_version,
+                    pending_version,
+                )
+            elif (
+                min_interval_hours > 0
+                and isinstance(last_check_ts, (int, float))
+                and (time.time() - float(last_check_ts)) < min_interval_hours * 3600
+            ):
+                elapsed_hours = (time.time() - float(last_check_ts)) / 3600
+                logger.debug(
+                    "Last check was %.1f hours ago (< %.1f h); skipping.",
+                    elapsed_hours,
+                    min_interval_hours,
+                )
+                return 0
+
         release = fetch_latest_release(download_url)
         logger.info("Latest available version: %s (%s)", release.version, release.release_id)
+        now_ts = time.time()
 
         has_update = is_newer_version(release.version, local_version)
         if not has_update and not force:
             logger.info("Antigravity is already up to date (%s).", local_version)
+            if not check_only and not dry_run:
+                save_state(
+                    state_path,
+                    {
+                        "last_check_ts": now_ts,
+                        "pending_version": None,
+                        "notified_version": None,
+                    },
+                )
             return 0
 
         if check_only:
@@ -390,15 +470,24 @@ def run_update(
 
         if is_app_running(install_dir):
             logger.info(
-                "Antigravity is currently running; deferring update (%s -> %s) to next run.",
+                "Antigravity is currently running; deferring update (%s -> %s) until app closes.",
                 local_version,
                 release.version,
             )
-            send_notification(
-                "Antigravity Update Ready",
-                f"Version {release.version} is available (installed: {local_version}). "
-                "Close Antigravity to allow automatic update on the next check.",
-                enabled=notify,
+            if notified_version != release.version:
+                send_notification(
+                    "Antigravity Update Ready",
+                    f"Version {release.version} is available (installed: {local_version}). "
+                    "It will install automatically once Antigravity is closed.",
+                    enabled=notify,
+                )
+            save_state(
+                state_path,
+                {
+                    "last_check_ts": now_ts,
+                    "pending_version": release.version,
+                    "notified_version": release.version,
+                },
             )
             return 0
 
@@ -419,7 +508,15 @@ def run_update(
 
             if is_app_running(install_dir):
                 logger.info(
-                    "Antigravity was launched during download; deferring swap to next run."
+                    "Antigravity was launched during download; deferring swap until app closes."
+                )
+                save_state(
+                    state_path,
+                    {
+                        "last_check_ts": now_ts,
+                        "pending_version": release.version,
+                        "notified_version": notified_version,
+                    },
                 )
                 return 0
 
@@ -428,6 +525,14 @@ def run_update(
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
+        save_state(
+            state_path,
+            {
+                "last_check_ts": now_ts,
+                "pending_version": None,
+                "notified_version": None,
+            },
+        )
         logger.info(
             "Successfully updated Antigravity: %s -> %s",
             local_version,
@@ -455,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             force=args.force,
             notify=not args.no_notify,
+            min_interval_hours=args.min_interval_hours,
         )
     except LockError as exc:
         logger.warning("%s", exc)

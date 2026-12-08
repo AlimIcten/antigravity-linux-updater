@@ -428,6 +428,80 @@ class TestUpdateOrchestrationAndCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(mod.read_installed_version(install_dir), "2.38.0")
 
+    def test_min_interval_skips_network_when_recent_check_was_up_to_date(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            state_dir = root / "state"
+            build_fake_install_dir(install_dir, "2.38.0")
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.38.0")
+                ) as fetch_mock,
+                mock.patch.object(mod, "download_file"),
+            ):
+                rc1 = mod.run_update(
+                    install_dir, state_dir=state_dir, min_interval_hours=24
+                )
+                rc2 = mod.run_update(
+                    install_dir, state_dir=state_dir, min_interval_hours=24
+                )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(fetch_mock.call_count, 1)
+
+    def test_pending_update_retries_without_waiting_24h_and_notifies_once(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            state_dir = root / "state"
+            build_fake_install_dir(install_dir, "2.38.0")
+            src_tar = root / "remote.tar.gz"
+            build_fake_tarball(src_tar, "2.39.0")
+
+            def fake_download(url: str, dest: Path, timeout: int = 300) -> None:
+                dest.write_bytes(src_tar.read_bytes())
+
+            running = True
+            with (
+                mock.patch.object(
+                    mod, "fetch_latest_release", return_value=self._make_release("2.39.0")
+                ) as fetch_mock,
+                mock.patch.object(
+                    mod, "is_app_running", side_effect=lambda *_, **__: running
+                ),
+                mock.patch.object(mod, "download_file", side_effect=fake_download),
+                mock.patch.object(mod, "send_notification") as notify_mock,
+            ):
+                # Run 1: detects 2.39.0, app running -> defers, notifies once, marks pending
+                rc1 = mod.run_update(
+                    install_dir, state_dir=state_dir, min_interval_hours=24
+                )
+                # Run 2: 15 min later, still running -> skips network & does not spam notification
+                rc2 = mod.run_update(
+                    install_dir, state_dir=state_dir, min_interval_hours=24
+                )
+                # Run 3: 15 min later, app closed -> installs immediately without waiting 24h
+                running = False
+                rc3 = mod.run_update(
+                    install_dir, state_dir=state_dir, min_interval_hours=24
+                )
+                # Run 4: 15 min later, now up-to-date -> skips network for 24h
+                rc4 = mod.run_update(
+                    install_dir, state_dir=state_dir, min_interval_hours=24
+                )
+
+            self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0))
+            self.assertEqual(mod.read_installed_version(install_dir), "2.39.0")
+            # Run 1 fetched, Run 2 skipped network (still running), Run 3 fetched to install, Run 4 skipped (recent)
+            self.assertEqual(fetch_mock.call_count, 2)
+            # 1 "Update Ready" notification + 1 "Updated" notification (no duplicate on Run 2)
+            self.assertEqual(notify_mock.call_count, 2)
+
 
 class TestInstallAndUninstallScripts(unittest.TestCase):
     def test_install_and_uninstall_scripts_in_temp_home(self) -> None:
@@ -458,11 +532,15 @@ class TestInstallAndUninstallScripts(unittest.TestCase):
             self.assertTrue(bin_path.is_file())
             self.assertTrue(os.access(bin_path, os.X_OK))
             service_text = service_path.read_text(encoding="utf-8")
-            self.assertIn(f'"{bin_path}" --install-dir "/tmp/custom agy"', service_text)
+            self.assertIn(
+                f'"{bin_path}" --install-dir "/tmp/custom agy" --min-interval-hours 24',
+                service_text,
+            )
             self.assertNotIn("network-online.target", service_text)
             self.assertIn("Restart=on-failure", service_text)
             timer_text = timer_path.read_text(encoding="utf-8")
-            self.assertIn("OnCalendar=daily", timer_text)
+            self.assertIn("OnActiveSec=1min", timer_text)
+            self.assertIn("OnUnitInactiveSec=15m", timer_text)
             self.assertIn("Persistent=true", timer_text)
 
             unres = subprocess.run(

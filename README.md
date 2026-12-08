@@ -7,9 +7,9 @@ Google Antigravity Linux `.tar.gz` kurulumu (`/home/alim/Antigravity-x64`) için
 - Harici Python paketi gerektirmez (sadece Python 3 standart kütüphanesi).
 - Kurulu sürümü `resources/app.asar` içinden doğrudan okur.
 - Resmi `https://antigravity.google/download` sayfasından güncel `linux-x64/Antigravity.tar.gz` bağlantısını otomatik çözer.
-- Uygulama o sırada çalışıyorsa (`/proc/*/exe` kontrolü) dosyalara dokunmaz, masaüstü bildirimi (`notify-send`) gönderip bir sonraki kontrole bırakır.
+- Uygulama o sırada çalışıyorsa (`/proc/*/exe` kontrolü) dosyalara dokunmaz, güncellemeyi "bekliyor" olarak işaretler (aynı sürüm için bildirimi yalnızca 1 kez gönderir) ve uygulama kapandıktan sonra en geç 15 dakika içinde (veya PC açılışında) otomatik kurar.
 - İndirme ve açma işlemini aynı dosya sisteminde geçici dizinde doğrular, ardından atomik dizin değişimi (`.bak` + hata durumunda otomatik geri alma) uygular.
-- `systemd --user` günlük kalıcı zamanlayıcı (`OnCalendar=daily`, `Persistent=true`) ile `sudo` gerektirmeden çalışır.
+- `systemd --user` zamanlayıcısı (`OnActiveSec=1min`, `OnUnitInactiveSec=15m`, `--min-interval-hours 24`) ile `sudo` gerektirmeden çalışır: güncelken günde yalnızca 1 kez internete çıkar, güncelleme bekliyorsa 15 dakikada bir uygulamanın kapanmasını yoklar.
 
 ## Kurulum
 
