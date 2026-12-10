@@ -6,6 +6,7 @@
 *Zero-dependency Python + `systemd --user` automatic updater for the Linux `.tar.gz` distribution of Google Antigravity.*
 
 [![CI](https://github.com/AlimIcten/antigravity-linux-updater/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AlimIcten/antigravity-linux-updater/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2EA44F)
 ![Linux](https://img.shields.io/badge/Linux-x86__64%20%C2%B7%20systemd-FCC624?logo=linux&logoColor=black)
@@ -81,7 +82,7 @@ docs/                    Tasarım / belgeler
 
 - **Katkı:** [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - **Güvenlik:** Açıkları herkese açık issue olarak bildirmeyin; [SECURITY.md](SECURITY.md) dosyasına bakın.
-- **Lisans:** Henüz belirlenmedi. Bir lisans dosyası eklenene kadar tüm hakları saklıdır.
+- **Lisans:** [MIT License](LICENSE)
 - **İletişim:** [@AlimIcten](https://github.com/AlimIcten)
 
 ---
@@ -114,5 +115,5 @@ python3 -m unittest tests/test_antigravity_updater.py -v
 
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - **Security:** See [SECURITY.md](SECURITY.md).
-- **License:** Not yet selected; all rights reserved until a license file is added.
+- **License:** [MIT License](LICENSE)
 - **Contact:** [@AlimIcten](https://github.com/AlimIcten)
