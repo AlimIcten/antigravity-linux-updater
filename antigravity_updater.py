@@ -28,6 +28,7 @@ DOWNLOAD_PAGE_URL = "https://antigravity.google/download"
 DEFAULT_INSTALL_DIR = Path.home() / "Antigravity-x64"
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "antigravity-updater"
 USER_AGENT = "antigravity-linux-updater/1.0"
+APP_BINARY_NAMES = ("antigravity-app", "antigravity")
 
 logger = logging.getLogger("antigravity-updater")
 
@@ -137,9 +138,18 @@ def fetch_latest_release(
     return parse_download_page(html)
 
 
+def find_app_binary(directory: Path) -> Path | None:
+    """Return the Antigravity executable inside directory if present."""
+    for name in APP_BINARY_NAMES:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def is_app_running(install_dir: Path, proc_root: Path = Path("/proc")) -> bool:
-    """Return True if any process is executing <install_dir>/antigravity."""
-    target_exe = (install_dir / "antigravity").resolve()
+    """Return True if any process is executing an Antigravity binary in install_dir."""
+    target_exes = {(install_dir / name).resolve() for name in APP_BINARY_NAMES}
     try:
         entries = list(proc_root.iterdir())
     except OSError:
@@ -156,7 +166,7 @@ def is_app_running(install_dir: Path, proc_root: Path = Path("/proc")) -> bool:
         if link_target.endswith(" (deleted)"):
             link_target = link_target[: -len(" (deleted)")]
         try:
-            if Path(link_target).resolve() == target_exe:
+            if Path(link_target).resolve() in target_exes:
                 return True
         except OSError:
             continue
@@ -217,18 +227,20 @@ def extract_and_verify(
     except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
         raise UpdaterError(f"Failed to extract {tarball_path}: {exc}") from exc
 
-    if (extract_dir / "antigravity").is_file():
+    binary_path = find_app_binary(extract_dir)
+    if binary_path is not None:
         candidate = extract_dir
     else:
         subdirs = [p for p in extract_dir.iterdir() if p.is_dir()]
-        matching = [p for p in subdirs if (p / "antigravity").is_file()]
+        matching = [
+            (p, b) for p in subdirs if (b := find_app_binary(p)) is not None
+        ]
         if len(matching) != 1:
             raise UpdaterError(
                 f"Extracted archive at {extract_dir} does not contain antigravity binary"
             )
-        candidate = matching[0]
+        candidate, binary_path = matching[0]
 
-    binary_path = candidate / "antigravity"
     if not os.access(binary_path, os.X_OK):
         raise UpdaterError(f"Extracted binary is not executable: {binary_path}")
 

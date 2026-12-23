@@ -89,10 +89,12 @@ class TestVersionAndReleaseDiscovery(unittest.TestCase):
             parse_download_page("<html><body>No downloads here</body></html>")
 
 
-def build_fake_install_dir(install_dir: Path, version: str) -> None:
+def build_fake_install_dir(
+    install_dir: Path, version: str, binary_name: str = "antigravity"
+) -> None:
     """Create a minimal Antigravity install directory with binary and app.asar."""
     install_dir.mkdir(parents=True, exist_ok=True)
-    binary = install_dir / "antigravity"
+    binary = install_dir / binary_name
     binary.write_bytes(b"#!/bin/sh\necho antigravity\n")
     binary.chmod(0o755)
     build_fake_asar(
@@ -106,11 +108,12 @@ def build_fake_tarball(
     version: str,
     top_dir: str | None = "Antigravity-x64",
     extra_members: list[tuple[str, bytes]] | None = None,
+    binary_name: str = "antigravity",
 ) -> None:
     """Create a synthetic Antigravity.tar.gz archive."""
     with tempfile.TemporaryDirectory() as tmp:
         src_root = Path(tmp) / (top_dir or "flat")
-        build_fake_install_dir(src_root, version)
+        build_fake_install_dir(src_root, version, binary_name=binary_name)
         with tarfile.open(tar_path, "w:gz") as tf:
             for item in sorted(src_root.rglob("*")):
                 rel = item.relative_to(src_root)
@@ -146,6 +149,31 @@ class TestProcessLockAndAtomicInstall(unittest.TestCase):
                 proc_root / "200" / "exe",
             )
             self.assertTrue(is_app_running(install_dir, proc_root=proc_root))
+
+    def test_is_app_running_detects_antigravity_app_binary(self) -> None:
+        from antigravity_updater import is_app_running
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity-x64"
+            build_fake_install_dir(install_dir, "2.43.0", binary_name="antigravity-app")
+            proc_root = root / "proc"
+            (proc_root / "300").mkdir(parents=True)
+            os.symlink(str(install_dir / "antigravity-app"), proc_root / "300" / "exe")
+            self.assertTrue(is_app_running(install_dir, proc_root=proc_root))
+
+    def test_extract_and_verify_supports_antigravity_app_binary(self) -> None:
+        from antigravity_updater import extract_and_verify, read_installed_version
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tar_path = root / "new-layout.tar.gz"
+            build_fake_tarball(
+                tar_path, "2.43.0", top_dir="Antigravity-x64", binary_name="antigravity-app"
+            )
+            extracted = extract_and_verify(tar_path, root / "staging", "2.43.0")
+            self.assertTrue((extracted / "antigravity-app").is_file())
+            self.assertEqual(read_installed_version(extracted), "2.43.0")
 
     def test_acquire_lock_prevents_concurrent_runs(self) -> None:
         from antigravity_updater import LockError, acquire_lock
