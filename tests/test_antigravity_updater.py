@@ -530,8 +530,111 @@ class TestUpdateOrchestrationAndCLI(unittest.TestCase):
             # 1 "Update Ready" notification + 1 "Updated" notification (no duplicate on Run 2)
             self.assertEqual(notify_mock.call_count, 2)
 
+    def test_corrupt_pending_version_in_state_is_ignored(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity"
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            build_fake_install_dir(install_dir, "2.39.0")
+            (state_dir / "state.json").write_text(
+                json.dumps({"pending_version": "not-a-semver", "last_check_ts": 0}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(mod, "fetch_latest_release", return_value=self._make_release("2.39.0")):
+                rc = mod.run_update(install_dir, state_dir=state_dir)
+            self.assertEqual(rc, 0)
+            saved = mod.load_state(state_dir / "state.json")
+            self.assertIsNone(saved.get("pending_version"))
+            self.assertFalse(saved.get("pending_force"))
+
+    def test_force_reinstall_while_running_executes_when_app_closes(self) -> None:
+        import antigravity_updater as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "Antigravity"
+            state_dir = root / "state"
+            build_fake_install_dir(install_dir, "2.39.0")
+            tarball = root / "same.tar.gz"
+            build_fake_tarball(tarball, "2.39.0")
+
+            running = True
+
+            def fake_download(_url: str, dest: Path, timeout: int = 300) -> None:
+                dest.write_bytes(tarball.read_bytes())
+
+            with (
+                mock.patch.object(mod, "fetch_latest_release", return_value=self._make_release("2.39.0")),
+                mock.patch.object(mod, "download_file", side_effect=fake_download) as dl_mock,
+                mock.patch.object(mod, "is_app_running", side_effect=lambda *_, **__: running),
+                mock.patch.object(mod, "send_notification") as notify_mock,
+            ):
+                # Run 1: --force while app is running -> defers and records pending_force=True
+                rc1 = mod.run_update(install_dir, force=True, state_dir=state_dir)
+                state_after_1 = mod.load_state(state_dir / "state.json")
+                self.assertTrue(state_after_1.get("pending_force"))
+                self.assertEqual(state_after_1.get("pending_version"), "2.39.0")
+                self.assertEqual(dl_mock.call_count, 0)
+
+                # Run 2: regular timer run (force=False) once app closes -> executes deferred reinstall!
+                running = False
+                rc2 = mod.run_update(
+                    install_dir, force=False, state_dir=state_dir, min_interval_hours=24
+                )
+                state_after_2 = mod.load_state(state_dir / "state.json")
+
+            self.assertEqual((rc1, rc2), (0, 0))
+            self.assertEqual(dl_mock.call_count, 1)
+            self.assertFalse(state_after_2.get("pending_force"))
+            self.assertIsNone(state_after_2.get("pending_version"))
+            self.assertEqual(notify_mock.call_count, 2)
+
 
 class TestInstallAndUninstallScripts(unittest.TestCase):
+    def test_install_script_missing_install_dir_and_systemd_dollar_newline_escaping(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        install_sh = repo_root / "install.sh"
+
+        with tempfile.TemporaryDirectory() as fake_home:
+            env = {**os.environ, "HOME": fake_home}
+            # 1. Missing --install-dir argument fails cleanly without unbound variable error
+            res_missing = subprocess.run(
+                [str(install_sh), "--install-dir"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertNotIn("unbound variable", res_missing.stderr)
+
+            # 2. Dollar sign in path is escaped as $$ for systemd ExecStart
+            res_dollar = subprocess.run(
+                [str(install_sh), "--install-dir", "/tmp/agy$HOME_dir", "--no-enable"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_dollar.returncode, 0, msg=res_dollar.stderr)
+            service_text = (
+                Path(fake_home) / ".config" / "systemd" / "user" / "antigravity-updater.service"
+            ).read_text(encoding="utf-8")
+            self.assertIn("/tmp/agy$$HOME_dir", service_text)
+
+            # 3. Newline in path is rejected
+            res_nl = subprocess.run(
+                [str(install_sh), "--install-dir", "/tmp/bad\npath", "--no-enable"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_nl.returncode, 0)
+
     def test_install_and_uninstall_scripts_in_temp_home(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         install_sh = repo_root / "install.sh"

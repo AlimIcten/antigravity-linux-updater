@@ -8,6 +8,10 @@ ENABLE_TIMER=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --install-dir)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --install-dir requires a non-empty PATH argument" >&2
+        exit 1
+      fi
       INSTALL_DIR="$2"
       shift 2
       ;;
@@ -41,7 +45,14 @@ import sys
 from pathlib import Path
 
 def systemd_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    if any(ch in value for ch in ("\n", "\r", "\0")):
+        raise SystemExit("Error: path contains forbidden control characters (newline/NUL)")
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+        .replace("$", "$$")
+    )
 
 src, dst, bin_path, install_dir = sys.argv[1:5]
 abs_bin = os.path.abspath(os.path.expanduser(bin_path))

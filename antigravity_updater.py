@@ -407,14 +407,29 @@ def run_update(
 
         state = load_state(state_path)
         pending_version = state.get("pending_version")
+        pending_force = bool(state.get("pending_force"))
         notified_version = state.get("notified_version")
         last_check_ts = state.get("last_check_ts")
 
-        has_pending = (
-            isinstance(pending_version, str)
-            and bool(pending_version)
-            and is_newer_version(pending_version, local_version)
-        )
+        has_pending = False
+        if isinstance(pending_version, str) and pending_version:
+            try:
+                has_pending = is_newer_version(pending_version, local_version) or (
+                    pending_force and parse_semver(pending_version) == parse_semver(local_version)
+                )
+            except UpdaterError as exc:
+                logger.warning(
+                    "Ignoring invalid pending_version %r in %s: %s",
+                    pending_version,
+                    state_path,
+                    exc,
+                )
+                pending_version = None
+                pending_force = False
+        else:
+            pending_force = False
+
+        effective_force = force or (has_pending and pending_force)
 
         if not check_only and not dry_run and not force:
             if has_pending:
@@ -448,7 +463,7 @@ def run_update(
         now_ts = time.time()
 
         has_update = is_newer_version(release.version, local_version)
-        if not has_update and not force:
+        if not has_update and not effective_force:
             logger.info("Antigravity is already up to date (%s).", local_version)
             if not check_only and not dry_run:
                 save_state(
@@ -456,6 +471,7 @@ def run_update(
                     {
                         "last_check_ts": now_ts,
                         "pending_version": None,
+                        "pending_force": False,
                         "notified_version": None,
                     },
                 )
@@ -481,23 +497,39 @@ def run_update(
             return 0
 
         if is_app_running(install_dir):
-            logger.info(
-                "Antigravity is currently running; deferring update (%s -> %s) until app closes.",
-                local_version,
-                release.version,
-            )
-            if notified_version != release.version:
-                send_notification(
-                    "Antigravity Update Ready",
-                    f"Version {release.version} is available (installed: {local_version}). "
-                    "It will install automatically once Antigravity is closed.",
-                    enabled=notify,
+            is_forced_reinstall = effective_force and not has_update
+            if is_forced_reinstall:
+                logger.info(
+                    "Antigravity is currently running; deferring forced reinstall (%s) until app closes.",
+                    release.version,
                 )
+            else:
+                logger.info(
+                    "Antigravity is currently running; deferring update (%s -> %s) until app closes.",
+                    local_version,
+                    release.version,
+                )
+            if notified_version != release.version or (is_forced_reinstall and not pending_force):
+                if is_forced_reinstall:
+                    send_notification(
+                        "Antigravity Reinstall Ready",
+                        f"Forced reinstall of version {release.version} is queued. "
+                        "It will install automatically once Antigravity is closed.",
+                        enabled=notify,
+                    )
+                else:
+                    send_notification(
+                        "Antigravity Update Ready",
+                        f"Version {release.version} is available (installed: {local_version}). "
+                        "It will install automatically once Antigravity is closed.",
+                        enabled=notify,
+                    )
             save_state(
                 state_path,
                 {
                     "last_check_ts": now_ts,
                     "pending_version": release.version,
+                    "pending_force": is_forced_reinstall,
                     "notified_version": release.version,
                 },
             )
@@ -527,6 +559,7 @@ def run_update(
                     {
                         "last_check_ts": now_ts,
                         "pending_version": release.version,
+                        "pending_force": bool(effective_force and not has_update),
                         "notified_version": notified_version,
                     },
                 )
@@ -542,6 +575,7 @@ def run_update(
             {
                 "last_check_ts": now_ts,
                 "pending_version": None,
+                "pending_force": False,
                 "notified_version": None,
             },
         )
